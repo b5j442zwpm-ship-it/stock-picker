@@ -64,3 +64,50 @@ def test_selling_pressure_blocks_buy():
 def test_chasing_far_above_support_waits():
     far = {**UP, "price": 121, "ma50": 104, "rsi14": 66}
     assert consult(far, GOODF, CTX)["verdict"] == "wait"
+
+
+# ---- new parameters: forecast revisions, rating moves, insiders, short interest, cash flow, learned model ----
+GOOD_X = {"eps_rev_30d": 0.03, "eps_rev_90d": 0.06, "rev_up_30d": 6, "rev_down_30d": 1, "upgrades_90d": 2,
+          "downgrades_90d": 0, "pt_raises_90d": 4, "pt_lowers_90d": 0, "insider_buys": 3, "insider_sells": 1,
+          "insider_net_pct": 0.02, "eps_growth_next_y": 0.2}
+CUTS = {"eps_rev_30d": -0.04, "eps_rev_90d": -0.08, "rev_up_30d": 0, "rev_down_30d": 7}
+
+
+def _by(c):
+    return {k["key"]: k for k in c["checks"]}
+
+
+def test_new_checks_read_extra_data():
+    c = consult(UP, {**GOODF, "marketCap": 1e11, "totalRevenue": 3e10, "shortPercentOfFloat": 0.01}, {**CTX, "extra": GOOD_X})
+    by = _by(c)
+    for k in ("revisions", "moves", "insiders", "cashflow", "short"):
+        assert by[k]["status"] == "good", (k, by[k])
+    assert c["verdict"] == "buy" and c["parts"]["sent"] > 50
+
+
+def test_forecast_cuts_block_buy():
+    c = consult(UP, GOODF, {**CTX, "extra": CUTS})
+    assert _by(c)["revisions"]["status"] == "bad"
+    assert c["verdict"] == "wait" and any("תחזיות" in w for w in c["waits"])
+
+
+def test_learned_model_weak_chart_blocks_buy():
+    tm = {"score": -0.5, "parts": [], "edge": {"beat3m": 0.41, "x3m": -0.03}}
+    c = consult(UP, GOODF, {**CTX, "tech_model": tm})
+    assert _by(c)["model"]["status"] == "bad"
+    assert c["verdict"] != "buy"
+    strong = consult(UP, GOODF, {**CTX, "tech_model": {**tm, "score": 0.7, "edge": {"beat3m": 0.6, "x3m": 0.03}}})
+    assert strong["verdict"] == "buy" and strong["parts"]["tech"] > c["parts"]["tech"]
+    assert "60%" in _by(strong)["model"]["plain"]
+
+
+def test_burning_cash_and_heavy_short_are_red_flags():
+    c = consult(UP, {**GOODF, "freeCashflow": -2e9, "marketCap": 1e10, "shortPercentOfFloat": 0.22}, CTX)
+    by = _by(c)
+    assert by["cashflow"]["status"] == "bad" and by["short"]["status"] == "bad"
+
+
+def test_etf_without_fundamentals_still_scores():
+    etf_ctx = {k: v for k, v in CTX.items() if k not in ("last_surprise", "surprises", "upside")}
+    c = consult(UP, {}, {**etf_ctx, "tech_model": {"score": 0.5, "parts": [], "edge": None}})
+    assert c["parts"]["fund"] is None and c["verdict"] in ("buy", "wait")
