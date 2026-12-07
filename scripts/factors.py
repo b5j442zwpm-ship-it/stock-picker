@@ -214,9 +214,9 @@ def _ic(df: pd.DataFrame, cols: list[str], target: str = "x3m") -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _weights(ic: pd.DataFrame, step: int) -> tuple[dict, dict]:
+def _weights(ic: pd.DataFrame, step: int, horizon: int = H3) -> tuple[dict, dict]:
     stats, w = {}, {}
-    n_eff_scale = step / H3  # samples overlap: 3-month windows taken every `step` days
+    n_eff_scale = step / horizon  # samples overlap: 3-month windows taken every `step` days
     for k in KEYS:
         x = ic[k].dropna() if k in ic else pd.Series(dtype=float)
         if len(x) < 10:
@@ -239,20 +239,69 @@ def composite(sc: pd.DataFrame, w: dict) -> pd.Series:
 
 
 def _summ(x: pd.DataFrame) -> dict:
-    x3 = x["x3m"].dropna()
-    return {"n": int(len(x)), "x3m": round(float(x3.mean()), 4) if len(x3) else None,
-            "beat3m": round(float((x3 > 0).mean()), 3) if len(x3) else None,
-            "r3m": round(float(x["r3m"].mean()), 4) if x["r3m"].notna().any() else None,
-            "win3m": round(float((x["r3m"].dropna() > 0).mean()), 3) if x["r3m"].notna().any() else None,
-            "x1m": round(float(x["x1m"].mean()), 4) if x["x1m"].notna().any() else None}
+    """Averages are winsorized (a few +300% moves would otherwise dominate) and come with medians."""
+    out = {"n": int(len(x))}
+    for k, lo, hi in (("x3m", -0.5, 0.75), ("x1m", -0.3, 0.4), ("r3m", -0.5, 0.75)):
+        v = x[k].dropna() if k in x else pd.Series(dtype=float)
+        out[k] = round(float(v.clip(lo, hi).mean()), 4) if len(v) else None
+        out["med_" + k] = round(float(v.median()), 4) if len(v) else None
+    v3, v1, r3 = x["x3m"].dropna(), x["x1m"].dropna(), x["r3m"].dropna()
+    out["beat3m"] = round(float((v3 > 0).mean()), 3) if len(v3) else None
+    out["beat1m"] = round(float((v1 > 0).mean()), 3) if len(v1) else None
+    out["win3m"] = round(float((r3 > 0).mean()), 3) if len(r3) else None
+    return out
 
 
 BUY_T, AVOID_T = 0.3, -0.3  # composite (as -1..+1 percentile) thresholds used by the verdict
+GAP_DAYS = {"x3m": 95, "x1m": 32}  # calendar days a training label needs before the test starts
 
 
 def _old_rule(df: pd.DataFrame) -> pd.Series:
     """Rough replay of the previous price rule (uptrend on all three averages, not overheated)."""
     return (df["trend"] >= 0.99) & (df["stretch"] <= 0.18) & (df["rsi"] < 75) & (df["rev_1m"] > -0.12)
+
+
+def _train(part: pd.DataFrame, target: str, step: int):
+    br = _breaks(part)
+    sc = score_values(part[KEYS], br)
+    for c in ("mkt", "date", target):
+        sc[c] = part[c].values
+    w, stats = _weights(_ic(sc, KEYS, target), step, H3 if target == "x3m" else H1)
+    raw = composite(sc, w)
+    tq = [float(v) for v in np.quantile(raw.dropna(), np.linspace(0, 1, NQ))]
+    return br, w, stats, tq
+
+
+def _apply(part: pd.DataFrame, br, w, tq) -> pd.Series:
+    raw = composite(score_values(part[KEYS], br), w)
+    return pd.Series(np.where(raw.notna(), np.interp(raw.fillna(0), np.maximum.accumulate(tq), np.linspace(-1, 1, NQ)),
+                              np.nan), index=part.index)
+
+
+def _walk_forward(lab: pd.DataFrame, target: str, step: int, folds: int = 5) -> tuple[dict, pd.DataFrame]:
+    """Expanding-window test: for each later block of dates, learn only from what was known before it."""
+    dates = np.sort(lab["date"].unique())
+    chunks = np.array_split(dates, folds)
+    tests, fold_ic = [], []
+    for k in range(2, folds):
+        start = pd.Timestamp(chunks[k][0])
+        tr = lab[lab["date"] <= start - pd.Timedelta(days=GAP_DAYS[target])]
+        te = lab[lab["date"].isin(chunks[k])].copy()
+        if len(tr) < 500 or te.empty:
+            continue
+        br, w, _, tq = _train(tr, target, step)
+        te["T"] = _apply(te, br, w, tq)
+        ic = _ic(te.assign(Tc=te["T"]), ["Tc"], target)
+        ic = ic["Tc"].dropna() if "Tc" in ic else pd.Series(dtype=float)
+        if len(ic):
+            fold_ic.append({"from": str(pd.Timestamp(chunks[k][0]).date()), "to": str(pd.Timestamp(chunks[k][-1]).date()),
+                            "ic": round(float(ic.mean()), 4)})
+        tests.append(te)
+    if not tests:
+        return {}, pd.DataFrame()
+    te = pd.concat(tests)
+    all_ic = [f["ic"] for f in fold_ic]
+    return {"ic": round(float(np.mean(all_ic)), 4) if all_ic else None, "folds": fold_ic}, te
 
 
 def fit(mk: dict, step: int = 5, symbols: set | None = None) -> dict:
@@ -262,57 +311,40 @@ def fit(mk: dict, step: int = 5, symbols: set | None = None) -> dict:
         return {}
     dates = np.sort(lab["date"].unique())
 
-    def train(part):
-        br = _breaks(part)
-        sc = score_values(part[KEYS], br)
-        for c in ("mkt", "date", "x3m"):
-            sc[c] = part[c].values
-        w, stats = _weights(_ic(sc, KEYS), step)
-        raw = composite(sc, w)
-        tq = [float(v) for v in np.quantile(raw.dropna(), np.linspace(0, 1, NQ))]
-        return br, w, stats, tq
-
-    def apply(part, br, w, tq):
-        raw = composite(score_values(part[KEYS], br), w)
-        return pd.Series(np.where(raw.notna(), np.interp(raw.fillna(0), np.maximum.accumulate(tq), np.linspace(-1, 1, NQ)),
-                                  np.nan), index=part.index)
-
-    # ---- honest test: learn on the first 60% of dates, test on the rest (3-month gap) -------
-    cut = dates[int(len(dates) * 0.6)]
-    gap = pd.Timestamp(cut) + pd.Timedelta(days=95)
-    tr, te = lab[lab["date"] <= cut], lab[lab["date"] > gap].copy()
+    # ---- honest test, for both horizons: walk forward, learning only from the past ------------
+    wf = {t: _walk_forward(lab if t == "x3m" else df[df["x1m"].notna()], t, step) for t in ("x3m", "x1m")}
+    horizon = max(wf, key=lambda t: (wf[t][0].get("ic") if wf[t][0].get("ic") is not None else -9))
+    wf_stats, te = wf[horizon]
+    wf_ic = wf_stats.get("ic") or 0.0
+    # how much the verdict may lean on this model: zero if it didn't work out of sample
+    trust = round(float(np.clip(wf_ic / 0.04, 0, 1)), 2)
     oos = {}
-    if len(tr) > 500 and te["date"].nunique() >= 8:
-        br, w, _, tq = train(tr)
-        te["T"] = apply(te, br, w, tq)
-        te_ic = _ic(te.assign(Tc=te["T"]), ["Tc"])["Tc"].dropna()
-        old = _old_rule(te)
-        oos = {"from": str(pd.Timestamp(te["date"].min()).date()), "to": str(pd.Timestamp(te["date"].max()).date()),
-               "ic": round(float(te_ic.mean()), 4) if len(te_ic) else None,
-               "ic_pos": round(float((te_ic > 0).mean()), 3) if len(te_ic) else None,
-               "buy": _summ(te[te["T"] >= BUY_T]), "avoid": _summ(te[te["T"] <= AVOID_T]),
-               "all": _summ(te), "old_buy": _summ(te[old])}
+    if not te.empty:
         q = te["T"].rank(pct=True)
-        oos["top20"] = _summ(te[q >= 0.8])
-        oos["bottom20"] = _summ(te[q <= 0.2])
+        oos = {"from": str(pd.Timestamp(te["date"].min()).date()), "to": str(pd.Timestamp(te["date"].max()).date()),
+               "ic": wf_stats.get("ic"), "folds": wf_stats.get("folds"),
+               "ic_other": {t: wf[t][0].get("ic") for t in wf if t != horizon},
+               "buy": _summ(te[te["T"] >= BUY_T]), "avoid": _summ(te[te["T"] <= AVOID_T]),
+               "all": _summ(te), "old_buy": _summ(te[_old_rule(te)]),
+               "top20": _summ(te[q >= 0.8]), "bottom20": _summ(te[q <= 0.2])}
 
     # ---- final model on all the history ----------------------------------------------------
-    br, w, stats, tq = train(lab)
-    lab = lab.copy()
-    lab["T"] = apply(lab, br, w, tq)
-    edges = np.linspace(-1, 1, 11)
+    base = lab if horizon == "x3m" else df[df["x1m"].notna()]
+    br, w, stats, tq = _train(base, horizon, step)
+    # "stocks with a similar score": from the out-of-sample rows when there are enough, so it is not flattering
+    src = te if len(te) >= 2000 else base.assign(T=_apply(base, br, w, tq))
+    edges = np.linspace(-1, 1, 6)
     buckets = []
     for lo, hi in zip(edges[:-1], edges[1:]):
-        b = lab[(lab["T"] >= lo) & ((lab["T"] < hi) | (hi >= 1))]
+        b = src[(src["T"] >= lo) & ((src["T"] < hi) | (hi >= 1))]
         if len(b) >= 30:
             buckets.append({"lo": round(float(lo), 2), "hi": round(float(hi), 2), **_summ(b)})
     tot = sum(abs(v) for v in w.values()) or 1
     return {"generated_at": datetime.now(timezone.utc).isoformat(timespec="minutes"),
             "from": str(pd.Timestamp(dates[0]).date()), "to": str(pd.Timestamp(dates[-1]).date()),
-            "samples": int(len(lab)), "dates": int(len(dates)), "step": step,
+            "samples": int(len(base)), "dates": int(len(dates)), "step": step, "horizon": horizon, "trust": trust,
             "weights": {k: round(v / tot, 4) for k, v in w.items()}, "stats": stats,
-            "breaks": br, "tq": tq, "buckets": buckets, "oos": oos,
-            "all": _summ(lab), "buy": _summ(lab[lab["T"] >= BUY_T]), "avoid": _summ(lab[lab["T"] <= AVOID_T])}
+            "breaks": br, "tq": tq, "buckets": buckets, "oos": oos, "all": _summ(base)}
 
 
 def _bucket(model: dict, T: float):
@@ -346,5 +378,6 @@ def live(model: dict, mk: dict) -> dict:
             parts.sort(key=lambda p: -abs(p["c"]))
             bk = _bucket(model, float(T[s]))
             out[s] = {"score": round(float(T[s]), 3), "parts": parts[:8],
-                      "edge": {k: bk.get(k) for k in ("x3m", "beat3m", "r3m", "win3m", "n")} if bk else None}
+                      "trust": model.get("trust"), "horizon": model.get("horizon"),
+                      "edge": {k: bk.get(k) for k in ("x3m", "beat3m", "x1m", "beat1m", "med_x3m", "n")} if bk else None}
     return out

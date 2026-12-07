@@ -92,13 +92,20 @@ def test_forecast_cuts_block_buy():
 
 
 def test_learned_model_weak_chart_blocks_buy():
-    tm = {"score": -0.5, "parts": [], "edge": {"beat3m": 0.41, "x3m": -0.03}}
+    tm = {"score": -0.5, "parts": [], "edge": {"beat3m": 0.41, "x3m": -0.03}, "trust": 1.0}
     c = consult(UP, GOODF, {**CTX, "tech_model": tm})
     assert _by(c)["model"]["status"] == "bad"
     assert c["verdict"] != "buy"
     strong = consult(UP, GOODF, {**CTX, "tech_model": {**tm, "score": 0.7, "edge": {"beat3m": 0.6, "x3m": 0.03}}})
     assert strong["verdict"] == "buy" and strong["parts"]["tech"] > c["parts"]["tech"]
     assert "60%" in _by(strong)["model"]["plain"]
+
+
+def test_untrusted_model_barely_moves_the_verdict():
+    tm = {"score": -0.5, "parts": [], "edge": None, "trust": 0.0}
+    c = consult(UP, GOODF, {**CTX, "tech_model": tm})
+    assert c["verdict"] == "buy" and c["parts"]["tech"] == consult(UP, GOODF, CTX)["parts"]["tech"]
+    assert "משקל" in _by(c)["model"]["text"]
 
 
 def test_burning_cash_and_heavy_short_are_red_flags():

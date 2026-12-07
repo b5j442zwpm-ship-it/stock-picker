@@ -433,13 +433,16 @@ def check_model(m, f, ctx):
     tm = ctx.get("tech_model")
     if not tm or tm.get("score") is None:
         return _chk("model", "tech", "בדיקה מול העבר", NA, "אין מספיק היסטוריה", 0)
-    T, e = tm["score"], tm.get("edge") or {}
+    T, e = tm["score"], _edge(tm)
     pos = [p["name"] for p in tm.get("parts", []) if p["c"] > 0.004][:3]
     neg = [p["name"] for p in tm.get("parts", []) if p["c"] < -0.004][:3]
     txt = f"ציון טכני {T * 100:+.0f} (מ-100- עד 100+)"
-    if e.get("beat3m") is not None:
-        txt += (f". מניות עם ציון דומה ב-3 השנים האחרונות: {e['beat3m'] * 100:.0f}% עשו יותר מהמדד ב-3 החודשים הבאים"
-                f", בממוצע {_pct(e['x3m'], 1)} מול המדד")
+    if e.get("beat") is not None:
+        txt += (f". מניות עם ציון דומה בעבר: {e['beat'] * 100:.0f}% עשו יותר מהמדד ב{e['when']} הבאים"
+                f", בממוצע {_pct(e['x'], 1)} מול המדד")
+    tr = tm.get("trust")
+    if tr is not None and tr < 0.5:
+        txt += ". בבדיקה על התקופה האחרונה הגרף לבדו לא חזה טוב, ולכן המשקל שלו בהמלצה נמוך"
     if pos:
         txt += ". מחזק: " + ", ".join(pos)
     if neg:
@@ -447,6 +450,13 @@ def check_model(m, f, ctx):
     st = GOOD if T >= 0.3 else BAD if T <= -0.3 else OK
     title = {GOOD: "התמונה הטכנית חזקה לפי נתוני העבר", OK: "תמונה טכנית בינונית", BAD: "תמונה טכנית חלשה לפי נתוני העבר"}[st]
     return _chk("model", "tech", title, st, txt, 0)
+
+
+def _edge(tm):
+    e = (tm or {}).get("edge") or {}
+    if (tm or {}).get("horizon") == "x1m":
+        return {"beat": e.get("beat1m"), "x": e.get("x1m"), "when": "חודש"}
+    return {"beat": e.get("beat3m"), "x": e.get("x3m"), "when": "שלושת החודשים"}
 
 
 def check_momentum(m, f, ctx):
@@ -667,9 +677,9 @@ def plain(c, m, f, ctx) -> str:
         return {GOOD: "הבורסה כולה בעלייה, וזה עוזר לרוב המניות", OK: "לבורסה כולה אין כרגע כיוון ברור",
                 BAD: "הבורסה כולה בירידה. בתקופה כזו גם מניות טובות יורדות"}[st]
     if k == "model":
-        e = (ctx.get("tech_model") or {}).get("edge") or {}
-        b = e.get("beat3m")
-        tail = (f" בדקנו 3 שנים אחורה: מניות עם גרף דומה עשו יותר מהבורסה ב-{b * 100:.0f}% מהמקרים בשלושת החודשים הבאים"
+        e = _edge(ctx.get("tech_model"))
+        b = e["beat"]
+        tail = (f" בדקנו אחורה: מניות עם גרף דומה עשו יותר מהבורסה ב-{b * 100:.0f}% מהמקרים ב{e['when']} הבאים."
                 if b is not None else "")
         return {GOOD: "הגרף של המניה נראה כמו גרפים שבעבר המשיכו לעלות." + tail,
                 OK: "הגרף של המניה לא חזק ולא חלש במיוחד." + tail,
@@ -714,7 +724,10 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
     rules = [c for c in checks if c["key"] in ("trend", "timing", "entry", "catalyst")]
     rules_t, _ = _score(rules)
     mt = (ctx.get("tech_model") or {}).get("score")
-    tech = rules_t if mt is None else (mt if rules_t is None else 0.55 * mt + 0.45 * rules_t)
+    trust = (ctx.get("tech_model") or {}).get("trust", 1.0)
+    trust = 1.0 if trust is None else trust
+    wm = 0.55 * trust  # the model only gets weight in proportion to how well it did out of sample
+    tech = rules_t if mt is None else (mt if rules_t is None else wm * mt + (1 - wm) * rules_t)
     fund, _ = _score(checks, "fund")          # the business: value, profits, cash, debt, growth, last report
     sent, _ = _score(checks, "sent")          # expectations: forecast revisions, ratings, insiders, short, news
     risk_s, _ = _score(checks, "risk")
@@ -777,7 +790,7 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
     if verdict == "buy" and revis == BAD:
         verdict = "wait"
         waits.append("האנליסטים מורידים עכשיו את תחזיות הרווח. לחכות שהתחזיות יתייצבו")
-    if verdict == "buy" and mt is not None and mt <= -0.2:
+    if verdict == "buy" and mt is not None and mt <= -0.2 and trust >= 0.5:
         verdict = "wait"
         waits.append("לפי 3 השנים האחרונות, מניות עם גרף כזה לרוב לא עשו יותר מהשוק. לחכות לשיפור בגרף")
 
@@ -791,7 +804,7 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
     agree = len(signs) <= 1 or all(x > 0 for x in signs) or all(x < 0 for x in signs)
     confidence = "גבוהה" if coverage > 0.7 and abs(overall) > 0.3 and agree \
         else "בינונית" if coverage > 0.5 and (agree or abs(overall) > 0.3) else "נמוכה"
-    edge = (ctx.get("tech_model") or {}).get("edge")
+    edge = _edge(ctx.get("tech_model")) if ctx.get("tech_model") else None
 
     # ---- headline reasons ---------------------------------------------------------------
     def top(lst, n):

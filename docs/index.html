@@ -528,14 +528,16 @@ function renderTrack(){
   const r=x=>x==null?'—':L(Math.round(x*100)+'%');
   const live=b.n_r1m?`<div class="stat"><div>מתוך ${b.n_r1m} המלצות קנייה מלפני חודש ויותר<b>${r(b.win1m)} עלו</b></div><div>שינוי ממוצע אחרי חודש<b class="${cls(b.r1m)}">${pct(b.r1m,1)}</b></div></div>`
    :`<p class="small">הכלי רושם כל המלצה. בעוד חודש יופיע כאן כמה מההמלצות באמת עלו.</p>`;
-  const better=ob.x3m!=null&&oa.x3m!=null&&ob.x3m>oa.x3m;
+  const h1=md.horizon==='x1m', bt=x=>h1?x.beat1m:x.beat3m, xx=x=>h1?x.x1m:x.x3m, when=h1?'חודש':'3 חודשים';
+  const better=xx(ob)!=null&&xx(oa)!=null&&xx(ob)>xx(oa)&&(o.ic||0)>0;
   const W=md.weights?Object.entries(md.weights).filter(([k,w])=>Math.abs(w)>=0.04).sort((a,b)=>Math.abs(b[1])-Math.abs(a[1])).slice(0,5):[];
   const FN={mom_12_1:'עלייה לאורך השנה',mom_6m:'עלייה בחצי שנה',hi52:'קרבה לשיא השנתי',rev_1m:'שינוי בחודש האחרון',rs_3m:'חוזק מול המדד',rs_sector:'חוזק מול מניות דומות',trend:'ממוצעים נעים',ma200_slope:'כיוון ממוצע 200',trend_q:'עלייה יציבה',stretch:'מרחק מממוצע 50',rsi:'RSI',macd:'תאוצה',updown:'נפח בימי עלייה',vol_surge:'נפח חריג',lowvol:'תנודתיות נמוכה',squeeze:'התכווצות תנודתיות'};
   $('#track').innerHTML=`<h2>האם הכלי צודק?</h2>${live}
-   ${ob.n?`<details><summary>בדיקה על העבר</summary><p class="small">הכלי לומד מ-${L(md.samples||0)} מקרים ב-3 השנים האחרונות איזה סימנים בגרף באמת הקדימו עלייה. כדי לבדוק ביושר, הוא למד רק מהחלק הראשון של התקופה ונבדק על החלק האחרון (${esc(o.from||'')} עד ${esc(o.to||'')}), שאותו לא ראה:</p>
-   <ul class="plain small"><li>כשהגרף קיבל ציון טוב, אחרי 3 חודשים המניה עשתה יותר מהבורסה ב-<b>${r(ob.beat3m)}</b> מהמקרים, בממוצע <b>${pct(ob.x3m,1)}</b> מול המדד.</li>
-   <li>לשם השוואה, כל המניות: ${r(oa.beat3m)} מהמקרים, בממוצע ${pct(oa.x3m,1)} מול המדד.</li>
-   ${oo.n?`<li>השיטה הקודמת (מגמה בלבד): ${r(oo.beat3m)} מהמקרים, בממוצע ${pct(oo.x3m,1)} מול המדד.</li>`:''}</ul>
+   ${ob.n?`<details><summary>בדיקה על העבר</summary><p class="small">הכלי לומד מ-${L(md.samples||0)} מקרים ב-3 השנים האחרונות איזה סימנים בגרף באמת הקדימו עלייה. כדי לבדוק ביושר, בכל פעם הוא למד רק ממה שהיה ידוע עד אז ונבדק על התקופה שאחריה (${esc(o.from||'')} עד ${esc(o.to||'')}):</p>
+   <ul class="plain small"><li>כשהגרף קיבל ציון טוב, אחרי ${when} המניה עשתה יותר מהבורסה ב-<b>${r(bt(ob))}</b> מהמקרים, בממוצע <b>${pct(xx(ob),1)}</b> מול המדד.</li>
+   <li>לשם השוואה, כל המניות: ${r(bt(oa))} מהמקרים, בממוצע ${pct(xx(oa),1)} מול המדד.</li>
+   ${oo.n?`<li>השיטה הקודמת (מגמה בלבד): ${r(bt(oo))} מהמקרים, בממוצע ${pct(xx(oo),1)} מול המדד.</li>`:''}</ul>
+   <p class="small">המשקל של הגרף בהמלצה נקבע לפי התוצאה הזו: <b>${L(Math.round((md.trust||0)*100)+'%')}</b> מהמשקל המלא. כשהגרף לא הצליח לחזות, ההמלצה נשענת יותר על מצב החברה והאנליסטים.</p>
    ${W.length?`<p class="small">הסימנים שהכי השפיעו: ${W.map(([k,w])=>esc(FN[k]||k)+(w<0?' (הפוך)':'')).join(', ')}.</p>`:''}
    <p class="small"><b>${better?'בתקופת הבדיקה הציון עזר לבחור מניות טובות יותר מהממוצע.':'בתקופת הבדיקה הגרף לבדו לא עזר הרבה, ולכן ההמלצה נשענת גם על מצב החברה והאנליסטים.'}</b> מה שקרה בעבר לא מבטיח את העתיד.</p></details>`:''}`;
 }
@@ -679,7 +681,7 @@ function partsHTML(c){
    ${bar('העסק עצמו',P.fund,'תמחור, רווחיות, תזרים מזומנים, חובות, צמיחה והדוח האחרון')}
    ${bar('ציפיות ואנליסטים',P.sent,'שינויים בתחזיות הרווח, שדרוגים, קניות של מנהלים, שורט וחדשות')}
    ${bar('ציון כולל',c.score,'השקלול של כל החלקים')}</div>
-   ${e&&e.beat3m!=null?`<p class="small" style="margin:8px 0 0">📊 <b>בדיקה מול העבר:</b> במניות עם גרף דומה לזה, ב-3 השנים האחרונות, <b>${L(Math.round(e.beat3m*100)+'%')}</b> עשו יותר מהבורסה בשלושת החודשים הבאים (בממוצע ${pct(e.x3m,1)} מול המדד).</p>`:''}
+   ${e&&e.beat!=null?`<p class="small" style="margin:8px 0 0">📊 <b>בדיקה מול העבר:</b> במניות עם גרף דומה לזה, <b>${L(Math.round(e.beat*100)+'%')}</b> עשו יותר מהבורסה ב${esc(e.when)} הבאים (בממוצע ${pct(e.x,1)} מול המדד).</p>`:''}
    <p class="muted tiny" style="margin:6px 0 0">ביטחון בהמלצה: ${esc(c.confidence)}. הביטחון גבוה כשיש מספיק נתונים וכל החלקים מצביעים לאותו כיוון.</p></section>`;
 }
 function toggleWatch(sym){const s=byS(sym);if(W[sym])delete W[sym];else W[sym]={target:null,seen:s&&s.consult.verdict};saveW();toast(W[sym]?'★ נוסף למעקב':'הוסר מהמעקב');renderTabs();if(tab==='watch')renderPanel();openStock(sym)}

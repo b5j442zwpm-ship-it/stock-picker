@@ -29,7 +29,8 @@ def test_model_learns_momentum_and_validates_out_of_sample():
     m = factors.fit(mk)
     assert m["weights"]["mom_12_1"] > 0 and m["stats"]["mom_12_1"]["ic"] > 0
     o = m["oos"]
-    assert o["ic"] > 0 and o["top20"]["x3m"] > o["bottom20"]["x3m"]
+    assert o["ic"] > 0 and o["top20"]["x3m"] > o["bottom20"]["x3m"] and len(o["folds"]) >= 2
+    assert 0 < m["trust"] <= 1 and m["horizon"] in ("x1m", "x3m")
     live = factors.live(m, mk)
     assert len(live) == 80
     one = next(iter(live.values()))
