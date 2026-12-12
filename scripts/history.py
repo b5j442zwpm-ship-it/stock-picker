@@ -5,20 +5,16 @@
    "what changed since yesterday" list for the morning summary.
 2. Live evaluation: for every past "buy" (and "avoid") event, how the stock did afterwards
    versus its benchmark, and whether it hit the target or the stop first.
-3. Simulated backtest: the price-based part of the verdict (trend + entry timing) replayed on
-   the last ~2 years of prices. Fundamentals can't be replayed (no point-in-time history),
-   so this tests the "when" half of the method, not the "what" half.
+The simulated backtest of the price/volume part lives in factors.py (fit), which also learns the
+weights the verdict uses.
 """
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-
-from verdict import BAD, GOOD, check_timing, check_trend
 
 MAX_EVENTS = 6000
 
@@ -126,41 +122,4 @@ def evaluate_live(hist: dict, closes: pd.DataFrame, bench_of: dict) -> dict:
             out["recent_buys"] = sorted(rows, key=lambda r: r["d"], reverse=True)[:15]
     first = min((e["d"] for e in hist["events"]), default=None)
     out["since"] = first
-    return out
-
-
-def simulate(closes: pd.DataFrame, symbols: list[str], bench_of: dict, price_metrics, exit_plan,
-             step: int = 10) -> dict:
-    """Replay trend + timing on history. Signal 'buy' = trend good and timing not bad."""
-    groups = {"buy": [], "avoid": [], "all": []}
-    for s in symbols:
-        if s not in closes:
-            continue
-        c = closes[s].dropna()
-        b = closes.get(bench_of.get(s))
-        b = b.dropna().reindex(c.index).ffill() if b is not None else None
-        for i in range(210, len(c) - 21, step):
-            m = price_metrics(c.iloc[:i + 1], None)
-            if not m:
-                continue
-            m["vol"] = m.get("vol") or 0.3
-            tr, tm = check_trend(m, {}, {}), check_timing(m, {}, {})
-            r1, r3 = _forward(c, i, 21), _forward(c, i, 63)
-            row = {"r1m": r1, "r3m": r3}
-            if b is not None:
-                b1, b3 = _forward(b, i, 21), _forward(b, i, 63)
-                row["x1m"] = r1 - b1 if r1 is not None and b1 is not None else None
-                row["x3m"] = r3 - b3 if r3 is not None and b3 is not None else None
-            groups["all"].append(row)
-            if tr["status"] == GOOD and tm["status"] != BAD:
-                ex = exit_plan(m, {}, None)
-                row = {**row, "hit": _first_hit(c, i, ex.get("target"), ex.get("stop"))}
-                groups["buy"].append(row)
-            elif tr["status"] == BAD:
-                groups["avoid"].append(row)
-    out = {k: _summ(v) for k, v in groups.items()}
-    idx = closes.dropna(how="all").index
-    out["from"] = str(idx[min(210, len(idx) - 1)].date()) if len(idx) else None
-    out["to"] = str(idx[-1].date()) if len(idx) else None
-    out["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="minutes")
     return out
