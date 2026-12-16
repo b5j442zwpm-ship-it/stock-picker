@@ -65,6 +65,11 @@ ul.plain{margin:8px 0 0;padding-inline-start:20px} ul.plain li{margin:3px 0}
 .tab{flex:none;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;font-weight:700;font-size:15px;border-radius:999px;padding:8px 14px;cursor:pointer}
 .tab.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .tab .n{font-weight:600;opacity:.7}
+.td-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+.td-box{border:1px solid var(--line);border-radius:12px;padding:10px}
+.td-box b{display:block;font-size:26px;font-variant-numeric:tabular-nums}
+.td-buy{color:var(--pos)}.td-avoid{color:var(--neg)}.td-wait{color:var(--warn,#b07a00)}
+b.td-wait{color:var(--warn,#b07a00)}
 /* stock rows / cards */
 .list{display:flex;flex-direction:column}
 .row{display:flex;align-items:center;gap:10px;padding:12px 2px;border-bottom:1px solid var(--line);cursor:pointer}
@@ -365,13 +370,15 @@ function alertsFor(sym){
 }
 function renderTabs(){
   const nb=D.stocks.filter(s=>s.consult.verdict==='buy').length, nw=Object.keys(W).length, nc=(D.changes||[]).length;
-  const T=[['buy',`🟢 שווה לקנות עכשיו <span class="n">${nb}</span>`],['dip',`🎯 מחיר טוב לקנייה <span class="n">${dipList().length}</span>`],['up',`🚀 במגמת עלייה <span class="n">${upList().length}</span>`],['watch',`★ המעקב שלי <span class="n">${nw}</span>`],['mine',`💼 המניות שלי <span class="n">${Object.keys(H).length}</span>`],['changes',`🔁 מה השתנה <span class="n">${nc}</span>`],['all',`📋 כל המניות <span class="n">${D.stocks.length}</span>`]];
+  const T=[['today',`📊 סיכום היום`],['buy',`🟢 שווה לקנות עכשיו <span class="n">${nb}</span>`],['dip',`🎯 מחיר טוב לקנייה <span class="n">${dipList().length}</span>`],['up',`🚀 במגמת עלייה <span class="n">${upList().length}</span>`],['watch',`★ המעקב שלי <span class="n">${nw}</span>`],['mine',`💼 המניות שלי <span class="n">${Object.keys(H).length}</span>`],['changes',`🔁 מה השתנה <span class="n">${nc}</span>`],['all',`📋 כל המניות <span class="n">${D.stocks.length}</span>`]];
   $('#tabs').innerHTML=T.map(([k,t])=>`<button class="tab ${tab===k?'on':''}" role="tab" onclick="setTab('${k}')">${t}</button>`).join('');
 }
 function setTab(k){tab=k;try{localStorage.setItem('sp_tab',k)}catch(e){};renderTabs();renderPanel();renderCats()}
 function renderPanel(){
   const P=$('#panel');
-  if(tab==='buy'){
+  if(tab==='today'){
+    renderToday(P);
+  } else if(tab==='buy'){
     const b=D.stocks.filter(s=>s.consult.verdict==='buy').sort((a,b)=>(b.consult.opp??b.consult.score)-(a.consult.opp??a.consult.score));
     P.innerHTML=`<h2>שווה לקנות עכשיו</h2><p class="muted small" style="margin-top:-4px">מניות שעברו את רוב הבדיקות: החברה במצב טוב, המחיר בעלייה, ואין סיבה לחכות. ראשונות: אלה שבמחיר כניסה טוב ועם הכי הרבה סימנים לעלייה קרובה.</p>
      <div class="list">${b.slice(0,showAll?999:8).map(s=>row(s,`<span>${s.consult.entry==='good'?'🎯 מחיר כניסה טוב · ':''}יעד רווח <span class="pos">${pct(s.consult.exit.target_pct)}</span> · עצירת הפסד <span class="neg">${pct(s.consult.exit.stop_pct)}</span></span>${sigLine(s)}`)).join('')||'<div class="empty">היום אין מניות שעברו את כל הבדיקות. זה קורה כשהבורסה חלשה, ואז עדיף לחכות.</div>'}</div>
@@ -410,6 +417,22 @@ function renderPanel(){
      <div id="alist"></div>`;
     renderAllList();
   }
+}
+function renderToday(P){
+  const S=D.stocks, n=v=>S.filter(s=>s.consult.verdict===v).length;
+  const top=S.filter(s=>s.consult.verdict==='buy').sort((a,b)=>b.consult.score-a.consult.score).slice(0,10);
+  const ch=D.changes||[], grp=(f,t)=>ch.filter(c=>(!f||c.from===f)&&c.to===t);
+  const toBuy=grp('','buy'), toAvoid=grp('','avoid'), buyWait=grp('buy','wait'), upWait=grp('avoid','wait');
+  const chip=(c,k)=>`<button class="chip td-${k}" onclick="openStock('${esc(c.symbol)}')">${esc(c.symbol)} · ${esc(c.name||'')}</button>`;
+  const box=(t,v,k)=>`<div class="td-box"><span class="muted small">${t}</span><b class="td-${k}">${L(v)}</b></div>`;
+  const sec=(t,a,k)=>a.length?`<h3>${t} <span class="muted">(${L(a.length)})</span></h3><div class="filters">${a.map(c=>chip(c,k)).join('')}</div>`:'';
+  const when=D.generated_at?new Date(D.generated_at).toLocaleString('he-IL',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+  P.innerHTML=`<h2>📊 סיכום היום</h2><p class="muted small" style="margin-top:-4px">תמונה מהירה של כל ${L(S.length)} המניות${when?`, עדכון ${L(when)}`:''}. לא ייעוץ השקעות.</p>
+   <div class="td-grid">${box('לקנות עכשיו',n('buy'),'buy')}${box('לחכות',n('wait'),'wait')}${box('לא לקנות',n('avoid'),'avoid')}</div>
+   <h3>10 הציונים הגבוהים ב"לקנות עכשיו"</h3>
+   ${top.length?`<div class="list">${top.map(s=>row(s,`<span>ציון ${L(s.consult.score)} · יעד <span class="pos">${num(s.consult.exit.target)}</span> · עצירה <span class="neg">${num(s.consult.exit.stop)}</span></span>`)).join('')}</div>`:'<div class="empty">היום אין מניות ב"לקנות עכשיו".</div>'}
+   <h3>מה השתנה מאתמול <span class="muted">(${L(ch.length)})</span></h3>
+   ${ch.length?sec('🟢 עברו ל"לקנות עכשיו"',toBuy,'buy')+sec('🔴 עברו ל"לא לקנות"',toAvoid,'avoid')+sec('🟡 ירדו מ"לקנות" ל"לחכות"',buyWait,'wait')+sec('⬆️ עלו מ"לא לקנות" ל"לחכות"',upWait,'wait'):'<div class="empty">אין שינויים בהמלצות מאז הבדיקה הקודמת.</div>'}`;
 }
 function renderAllList(){
   const q=norm(aq), usd=(D.market||{}).usdils||3.7, M=k=>s=>s.metrics[k]??-9;
