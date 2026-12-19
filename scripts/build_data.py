@@ -23,8 +23,9 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verdict import consult, earnings_context, exit_plan  # noqa: E402
+from verdict import consult, earnings_context  # noqa: E402
 import history  # noqa: E402
+import factors  # noqa: E402
 
 import numpy as np
 import pandas as pd
@@ -224,7 +225,97 @@ INFO_KEYS = ["shortName", "longName", "sector", "industry", "marketCap", "curren
              "freeCashflow", "dividendYield", "targetMeanPrice", "recommendationMean",
              "numberOfAnalystOpinions", "currentPrice", "grossMargins", "totalCash", "totalDebt",
              "operatingCashflow", "recommendationKey", "earningsTimestamp", "earningsTimestampStart",
-             "shortPercentOfFloat", "longBusinessSummary", "quoteType", "totalAssets"]
+             "shortPercentOfFloat", "longBusinessSummary", "quoteType", "totalAssets",
+             "priceToSalesTrailing12Months", "enterpriseToRevenue", "totalRevenue", "returnOnAssets",
+             "earningsQuarterlyGrowth", "heldPercentInstitutions", "heldPercentInsiders", "shortRatio",
+             "payoutRatio", "beta", "ebitdaMargins"]
+
+EXTRA_MODULES = ["earningsTrend", "recommendationTrend", "netSharePurchaseActivity", "upgradeDowngradeHistory"]
+
+
+def _raw(v):
+    return v.get("raw") if isinstance(v, dict) else v
+
+
+def parse_extra(res: dict, now: float | None = None) -> dict:
+    """Estimate revisions, analyst rating trend, recent up/downgrades and insider buying, from one
+    Yahoo quoteSummary answer. These are among the better-documented predictors of the next months:
+    analysts raising profit forecasts, upgrades, and insiders buying with their own money."""
+    now = now or time.time()
+    out = {}
+    trend = ((res.get("earningsTrend") or {}).get("trend")) or []
+    revs, up30, dn30 = [], 0, 0
+    for t in trend:
+        if t.get("period") not in ("0q", "+1q", "0y", "+1y"):
+            continue
+        et = t.get("epsTrend") or {}
+        cur, d30, d90 = clean(_raw(et.get("current"))), clean(_raw(et.get("30daysAgo"))), clean(_raw(et.get("90daysAgo")))
+        if cur is not None and d30 not in (None, 0):
+            revs.append((t["period"], (cur - d30) / abs(d30), (cur - d90) / abs(d90) if d90 not in (None, 0) else None))
+        er = t.get("epsRevisions") or {}
+        up30 += clean(_raw(er.get("upLast30days"))) or 0
+        dn30 += clean(_raw(er.get("downLast30days"))) or 0
+        if t.get("period") == "+1y":
+            g = clean(_raw((t.get("earningsEstimate") or {}).get("growth")))
+            if g is not None:
+                out["eps_growth_next_y"] = g
+            g = clean(_raw((t.get("revenueEstimate") or {}).get("growth")))
+            if g is not None:
+                out["rev_growth_next_y"] = g
+    fy = [r for r in revs if r[0] in ("0y", "+1y")] or revs
+    if fy:
+        out["eps_rev_30d"] = float(np.mean([r[1] for r in fy]))
+        r90 = [r[2] for r in fy if r[2] is not None]
+        if r90:
+            out["eps_rev_90d"] = float(np.mean(r90))
+    if up30 or dn30:
+        out["rev_up_30d"], out["rev_down_30d"] = int(up30), int(dn30)
+
+    def rec_mean(t):
+        n = {k: clean(t.get(k)) or 0 for k in ("strongBuy", "buy", "hold", "sell", "strongSell")}
+        tot = sum(n.values())
+        return (n["strongBuy"] + 2 * n["buy"] + 3 * n["hold"] + 4 * n["sell"] + 5 * n["strongSell"]) / tot if tot >= 3 else None
+
+    rt = {t.get("period"): rec_mean(t) for t in ((res.get("recommendationTrend") or {}).get("trend") or [])}
+    if rt.get("0m") is not None and rt.get("-3m") is not None:
+        out["rec_change_3m"] = rt["0m"] - rt["-3m"]  # negative = analysts got more positive
+    elif rt.get("0m") is not None and rt.get("-1m") is not None:
+        out["rec_change_3m"] = rt["0m"] - rt["-1m"]
+
+    hist = ((res.get("upgradeDowngradeHistory") or {}).get("history")) or []
+    ups = downs = raises = lowers = 0
+    for h in hist:
+        ts = clean(_raw(h.get("epochGradeDate")))
+        if not ts or now - ts > 90 * 86400:
+            continue
+        a = (h.get("action") or "").lower()
+        ups += a == "up"
+        downs += a == "down"
+        pa = (h.get("priceTargetAction") or "").lower()
+        raises += pa.startswith("raise")
+        lowers += pa.startswith("lower")
+    if hist:
+        out.update({"upgrades_90d": ups, "downgrades_90d": downs, "pt_raises_90d": raises, "pt_lowers_90d": lowers})
+
+    ns = res.get("netSharePurchaseActivity") or {}
+    if ns:
+        out["insider_buys"] = int(clean(_raw(ns.get("buyInfoCount"))) or 0)
+        out["insider_sells"] = int(clean(_raw(ns.get("sellInfoCount"))) or 0)
+        npct = clean(_raw(ns.get("netPercentInsiderShares")))
+        if npct is not None:
+            out["insider_net_pct"] = npct
+    return out
+
+
+def fetch_extra(t, s: str) -> dict:
+    try:
+        from yfinance.scrapers.analysis import Analysis
+        res = Analysis(t._data, s)._fetch(EXTRA_MODULES)
+        res = ((res or {}).get("quoteSummary") or {}).get("result") or []
+        return parse_extra(res[0]) if res else {}
+    except Exception as e:  # noqa: BLE001
+        print(f"  extra {s} failed: {e}", file=sys.stderr)
+        return {}
 
 
 def fetch_earnings(t) -> list[dict]:
@@ -262,6 +353,7 @@ def fetch_all(universe, yf):
                 infos[s] = {k: info.get(k) for k in INFO_KEYS}
                 is_fund = (info.get("quoteType") or "").upper() in ("ETF", "MUTUALFUND")
                 infos[s]["_earnings"] = fetch_earnings(t) if not (s.endswith(".TA") or is_fund) else []
+                infos[s]["_extra"] = fetch_extra(t, s) if not is_fund else {}
                 break
             except Exception as e:  # noqa: BLE001
                 print(f"  info {s} attempt {attempt + 1}: {e}", file=sys.stderr)
@@ -525,6 +617,18 @@ def build(universe, closes: pd.DataFrame, infos: dict, news: dict, market_news: 
     lowrisk_rank = pct_rank(g(lambda r: r["m"]["vol"]), False)
 
     regime = market_regime(closes, market_news)
+    # technical model: learn from 3 years of prices which price/volume signals predicted the next 3 months
+    bench_of = {u["symbol"]: BENCH[u["market"]] for u in universe}
+    group_of = {r["symbol"]: r["f"].get("sector") or r.get("group") or "" for r in rows}
+    stock_syms = {r["symbol"] for r in rows if (r["f"].get("quoteType") or "").upper() not in ("ETF", "MUTUALFUND")}
+    try:
+        mk = factors.markets(closes, volumes, bench_of, group_of)
+        model = factors.fit(mk, step=5, symbols=stock_syms)
+        tech = factors.live(model, mk)
+    except Exception as e:  # noqa: BLE001 - never lose the daily update over the model
+        print(f"  technical model failed: {e}", file=sys.stderr)
+        model, tech = {}, {}
+    print(f"  technical model: {model.get('samples', 0)} samples, out-of-sample IC {(model.get('oos') or {}).get('ic')}")
     # sector rotation: which sectors are attracting money this month (average 1-month move per sector)
     sec_of = lambda r: r["f"].get("sector") or r.get("group") or ""  # noqa: E731
     by_sec: dict[str, list[float]] = {}
@@ -548,7 +652,8 @@ def build(universe, closes: pd.DataFrame, infos: dict, news: dict, market_news: 
                                            "news_count": r["news_count"], "neg_headlines": neg_titles,
                                            "sector_rank": (sec_rank.get(sec_of(r)) or 0) / 100 if sec_of(r) in sec_rank else None,
                                            "sector_ret_1m": sec_avg.get(sec_of(r)),
-                                           "risk_level": lvl, "market": regime})
+                                           "risk_level": lvl, "market": regime, "tech_model": tech.get(k),
+                                           "extra": f.get("_extra") or {}})
         is_etf = (f.get("quoteType") or "").upper() in ("ETF", "MUTUALFUND")
         if is_etf:  # a fund is not a company: keep the wording right
             consultation["summary"] = consultation["summary"].replace("חברה טובה", "קרן טובה").replace("חברה במצב טוב", "קרן במצב טוב")
@@ -574,13 +679,11 @@ def build(universe, closes: pd.DataFrame, infos: dict, news: dict, market_news: 
         })
     # ---- track record, daily changes, watchlist alerts ----------------------------------
     today = datetime.now(timezone.utc).date().isoformat()
-    bench_of = {u["symbol"]: BENCH[u["market"]] for u in universe}
     hist = history.load(HIST)
     changes = history.update(hist, stocks, today)
     HIST.write_text(json.dumps(hist, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     track = {"live": history.evaluate_live(hist, closes, bench_of),
-             "sim": history.simulate(closes, [s["symbol"] for s in stocks if s["type"] == "stock"], bench_of,
-                                     price_metrics, exit_plan, step=10 if len(stocks) <= 150 else 20)}
+             "model": {k: v for k, v in model.items() if k not in ("breaks", "tq")}}
     watch = watch_alerts(load_watchlist(), stocks, changes)
     return {"generated_at": datetime.now(timezone.utc).isoformat(timespec="minutes"),
             "changes": changes, "track": track, "watchlist": watch,
