@@ -68,6 +68,9 @@ ul.plain{margin:8px 0 0;padding-inline-start:20px} ul.plain li{margin:3px 0}
 .td-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
 .td-box{border:1px solid var(--line);border-radius:12px;padding:10px}
 .td-box b{display:block;font-size:26px;font-variant-numeric:tabular-nums}
+.td-mk{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:8px 0}
+.td-mk div{border:1px solid var(--line);border-radius:10px;padding:10px;font-size:13px;color:var(--muted)}
+.td-mk b{display:block;font-size:18px;color:var(--text);font-variant-numeric:tabular-nums}
 .td-buy{color:var(--pos)}.td-avoid{color:var(--neg)}.td-wait{color:var(--warn,#b07a00)}
 b.td-wait{color:var(--warn,#b07a00)}
 /* stock rows / cards */
@@ -240,7 +243,7 @@ let showAll=0, showUp=0, showDip=0, D=null, tab='buy', vf='', mf='', gf='', aq='
 const SORTS=[['best','מיון: ההמלצה הכי טובה'],['opp','הזדמנות: מחיר טוב וסימנים לעלייה'],['up3m','עלו הכי הרבה ב-3 חודשים'],['day','עלו הכי הרבה היום'],['down','ירדו הכי הרבה היום'],['y1','עלו הכי הרבה בשנה'],['high','הכי קרובות לשיא השנתי'],['risk','הכי רגועות (סיכון נמוך)'],['upside','פוטנציאל לפי אנליסטים'],['cap','החברות הגדולות']];
 try{W=JSON.parse(localStorage.getItem('sp_watch')||'{}')}catch(e){}
 try{H=JSON.parse(localStorage.getItem('sp_hold')||'{}')}catch(e){}
-try{tab=localStorage.getItem('sp_tab')||'buy'}catch(e){}
+try{tab=localStorage.getItem('sp_tab')||'today'}catch(e){}
 
 const $=s=>document.querySelector(s);
 const L=t=>'⁦'+t+'⁩';
@@ -370,7 +373,7 @@ function alertsFor(sym){
 }
 function renderTabs(){
   const nb=D.stocks.filter(s=>s.consult.verdict==='buy').length, nw=Object.keys(W).length, nc=(D.changes||[]).length;
-  const T=[['today',`📊 סיכום היום`],['buy',`🟢 שווה לקנות עכשיו <span class="n">${nb}</span>`],['dip',`🎯 מחיר טוב לקנייה <span class="n">${dipList().length}</span>`],['up',`🚀 במגמת עלייה <span class="n">${upList().length}</span>`],['watch',`★ המעקב שלי <span class="n">${nw}</span>`],['mine',`💼 המניות שלי <span class="n">${Object.keys(H).length}</span>`],['changes',`🔁 מה השתנה <span class="n">${nc}</span>`],['all',`📋 כל המניות <span class="n">${D.stocks.length}</span>`]];
+  const T=[['today',`📊 דשבורד היום`],['buy',`🟢 שווה לקנות עכשיו <span class="n">${nb}</span>`],['dip',`🎯 מחיר טוב לקנייה <span class="n">${dipList().length}</span>`],['up',`🚀 במגמת עלייה <span class="n">${upList().length}</span>`],['watch',`★ המעקב שלי <span class="n">${nw}</span>`],['mine',`💼 המניות שלי <span class="n">${Object.keys(H).length}</span>`],['changes',`🔁 מה השתנה <span class="n">${nc}</span>`],['all',`📋 כל המניות <span class="n">${D.stocks.length}</span>`]];
   $('#tabs').innerHTML=T.map(([k,t])=>`<button class="tab ${tab===k?'on':''}" role="tab" onclick="setTab('${k}')">${t}</button>`).join('');
 }
 function setTab(k){tab=k;try{localStorage.setItem('sp_tab',k)}catch(e){};renderTabs();renderPanel();renderCats()}
@@ -418,6 +421,20 @@ function renderPanel(){
     renderAllList();
   }
 }
+function tdMarket(){
+  const M=D.market; if(!M) return '';
+  const st={positive:['חיובי','pos'],neutral:['מעורב',''],negative:['שלילי','neg']}[M.state]||['',''];
+  const ix=(t,o,use3m)=>{if(!o||o.last==null)return '';const r=use3m?o.ret_3m:o.ret_1m;
+    const parts=[r!=null?`${pct(r,1)} ב${use3m?'שלושה חודשים':'חודש'}`:'',o.above_ma200!=null?(o.above_ma200?'מעל ':'מתחת ל')+'ממוצע 200 יום':'',use3m&&o.dd!=null&&o.dd<-0.1?`${pct(o.dd,1)} מהשיא`:''].filter(Boolean);
+    return `<div>${t}<b>${num(o.last,o.last>1000?0:2)}</b><span class="${cls(r)}">${parts.join(', ')}</span></div>`};
+  const vixT=M.vix==null?'':M.vix>=30?'פחד גבוה':M.vix>=25?'פחד':M.vix<16?'רוגע':'לחץ רגיל';
+  return `<h3>מצב השוק: <span class="${st[1]}">${st[0]}</span></h3><div class="td-mk">
+   ${ix('S&P 500 (SPY)',M.spy,1)}${ix('נאסד"ק 100 (QQQ)',M.qqq,1)}${ix('ת"א 125',M.ta125,0)}
+   ${M.vix!=null?`<div>מדד הפחד (VIX)<b>${num(M.vix,1)}</b>${vixT}</div>`:''}
+   ${M.usdils?`<div>דולר/שקל<b>${num(M.usdils,3)}</b>שער נוכחי</div>`:''}
+   ${M.tnx!=null?`<div>תשואת אג"ח 10 שנים<b>${num(M.tnx,2)}%</b>ארה"ב</div>`:''}</div>
+   ${(M.notes||[]).length?`<ul class="plain small muted">${M.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul>`:''}`;
+}
 function renderToday(P){
   const S=D.stocks, n=v=>S.filter(s=>s.consult.verdict===v).length;
   const top=S.filter(s=>s.consult.verdict==='buy').sort((a,b)=>b.consult.score-a.consult.score).slice(0,10);
@@ -427,8 +444,9 @@ function renderToday(P){
   const box=(t,v,k)=>`<div class="td-box"><span class="muted small">${t}</span><b class="td-${k}">${L(v)}</b></div>`;
   const sec=(t,a,k)=>a.length?`<h3>${t} <span class="muted">(${L(a.length)})</span></h3><div class="filters">${a.map(c=>chip(c,k)).join('')}</div>`:'';
   const when=D.generated_at?new Date(D.generated_at).toLocaleString('he-IL',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'}):'';
-  P.innerHTML=`<h2>📊 סיכום היום</h2><p class="muted small" style="margin-top:-4px">תמונה מהירה של כל ${L(S.length)} המניות${when?`, עדכון ${L(when)}`:''}. לא ייעוץ השקעות.</p>
+  P.innerHTML=`<h2>📊 דשבורד היום</h2><p class="muted small" style="margin-top:-4px">תמונה מהירה של כל ${L(S.length)} המניות${when?`, עדכון ${L(when)}`:''}. לא ייעוץ השקעות.</p>
    <div class="td-grid">${box('לקנות עכשיו',n('buy'),'buy')}${box('לחכות',n('wait'),'wait')}${box('לא לקנות',n('avoid'),'avoid')}</div>
+   ${tdMarket()}
    <h3>10 הציונים הגבוהים ב"לקנות עכשיו"</h3>
    ${top.length?`<div class="list">${top.map(s=>row(s,`<span>ציון ${L(s.consult.score)} · יעד <span class="pos">${num(s.consult.exit.target)}</span> · עצירה <span class="neg">${num(s.consult.exit.stop)}</span></span>`)).join('')}</div>`:'<div class="empty">היום אין מניות ב"לקנות עכשיו".</div>'}
    <h3>מה השתנה מאתמול <span class="muted">(${L(ch.length)})</span></h3>
