@@ -209,8 +209,13 @@ def check_valuation(m, f, ctx):
     pe = fpe if fpe and fpe > 0 else tpe if tpe and tpe > 0 else None
     if pe is None:
         if (tpe is not None and tpe < 0) or (_f(f.get("profitMargins")) or 0) < 0:
+            ps, rg = _f(f.get("priceToSalesTrailing12Months")), _f(f.get("revenueGrowth"))
+            if ps is not None and ps <= 2.5 and (rg or 0) > 0:
+                return _chk("value", "fund", "מפסידה, אבל זולה ביחס למכירות", OK,
+                            f"אין מכפיל רווח, אבל המחיר רק פי {ps:.1f} מהמכירות השנתיות והמכירות גדלות", 1.2)
             return _chk("value", "fund", "החברה מפסידה, אין מכפיל רווח", BAD,
-                        "המחיר נשען על ציפייה לרווחים עתידיים, לא על רווח קיים", 1.2)
+                        "המחיר נשען על ציפייה לרווחים עתידיים, לא על רווח קיים"
+                        + (f" (המחיר פי {ps:.1f} מהמכירות השנתיות)" if ps else ""), 1.2)
         return _chk("value", "fund", "תמחור", NA, "אין נתוני מכפיל", 1.2)
     # Rough "fair" P/E band by sector (long-run norms)
     cheap, rich = {"Financial Services": (10, 18), "Energy": (9, 16), "Utilities": (14, 22),
@@ -220,7 +225,15 @@ def check_valuation(m, f, ctx):
     txt = f"מכפיל רווח {'עתידי' if pe == fpe else 'נוכחי'} {pe:.1f}"
     if peg:
         txt += f", PEG {peg:.1f}"
-    if peg and 0 < peg < 1.2 or pe < cheap:
+    evm = _f(f.get("enterpriseToEbitda"))
+    fin = sector in ("Financial Services", "Real Estate")
+    if evm and evm > 0 and not fin:
+        txt += f", שווי/EBITDA {evm:.1f}"
+    fy = _fcf_yield(f)
+    if fy is not None and not fin:
+        txt += f", תשואת תזרים {fy * 100:.1f}%"
+    cheap_cash = not fin and ((evm and 0 < evm < 9) or (fy is not None and fy >= 0.06))
+    if peg and 0 < peg < 1.2 or pe < cheap or (cheap_cash and pe < rich):
         return _chk("value", "fund", "תמחור אטרקטיבי", GOOD, txt + " (זול ביחס לסקטור או לצמיחה)", 1.2)
     growth_ok = (eg or 0) > 0.25 or (peg and peg < 2)
     if pe > rich * 1.6 and not growth_ok:
@@ -234,6 +247,7 @@ def check_valuation(m, f, ctx):
 
 def check_profitability(m, f, ctx):
     pm, roe, om = _f(f.get("profitMargins")), _f(f.get("returnOnEquity")), _f(f.get("operatingMargins"))
+    gm, roa = _f(f.get("grossMargins")), _f(f.get("returnOnAssets"))
     if pm is None and roe is None:
         return _chk("quality", "fund", "רווחיות", NA, "אין נתונים", 1.2)
     parts = []
@@ -243,10 +257,14 @@ def check_profitability(m, f, ctx):
         parts.append(f"תשואה על ההון {roe * 100:.0f}%")
     if om is not None:
         parts.append(f"שולי רווח תפעולי {om * 100:.0f}%")
+    if gm is not None and gm > 0:
+        parts.append(f"שולי רווח גולמי {gm * 100:.0f}%")
+    if roa is not None:
+        parts.append(f"תשואה על הנכסים {roa * 100:.0f}%")
     txt = ", ".join(parts)
     if (pm is not None and pm < 0) or (roe is not None and roe < 0):
         return _chk("quality", "fund", "החברה מפסידה כסף", BAD, txt, 1.2)
-    if (pm or 0) >= 0.15 or (roe or 0) >= 0.18:
+    if (pm or 0) >= 0.15 or (roe or 0) >= 0.18 or ((gm or 0) >= 0.55 and (pm or 0) >= 0.08) or (roa or 0) >= 0.10:
         return _chk("quality", "fund", "עסק רווחי מאוד", GOOD, txt, 1.2)
     if (pm is not None and pm < 0.04) and (roe is None or roe < 0.08):
         return _chk("quality", "fund", "רווחיות נמוכה", BAD, txt, 1.2)
@@ -255,7 +273,6 @@ def check_profitability(m, f, ctx):
 
 def check_balance(m, f, ctx):
     de, cr = _f(f.get("debtToEquity")), _f(f.get("currentRatio"))
-    fcf = _f(f.get("freeCashflow"))
     cash, debt = _f(f.get("totalCash")), _f(f.get("totalDebt"))
     fin = (f.get("sector") or "") in ("Financial Services", "Real Estate", "Utilities")
     parts, bad, good = [], 0, 0
@@ -270,10 +287,6 @@ def check_balance(m, f, ctx):
     if cr is not None and not fin:
         parts.append(f"יחס שוטף {cr:.1f}")
         bad += cr < 0.8
-    if fcf is not None:
-        parts.append("תזרים מזומנים חופשי " + ("חיובי" if fcf > 0 else "שלילי"))
-        bad += fcf < 0
-        good += fcf > 0
     if not parts:
         return _chk("balance", "fund", "איתנות פיננסית", NA, "אין נתונים", 1.0)
     txt = ", ".join(parts)
@@ -288,19 +301,189 @@ def check_balance(m, f, ctx):
 
 def check_growth(m, f, ctx):
     rg, eg = _f(f.get("revenueGrowth")), _f(f.get("earningsGrowth"))
-    if rg is None and eg is None:
+    x = ctx.get("extra") or {}
+    fe, fr = _f(x.get("eps_growth_next_y")), _f(x.get("rev_growth_next_y"))
+    if rg is None and eg is None and fe is None:
         return _chk("growth", "fund", "צמיחה", NA, "אין נתונים", 1.0)
     parts = []
     if rg is not None:
         parts.append(f"הכנסות {_pct(rg)} בשנה")
     if eg is not None:
         parts.append(f"רווח {_pct(eg)} בשנה")
+    if fe is not None:
+        parts.append(f"תחזית לרווח בשנה הבאה {_pct(fe)}")
+    if fr is not None:
+        parts.append(f"תחזית להכנסות בשנה הבאה {_pct(fr)}")
     txt = ", ".join(parts)
-    if (rg or 0) >= 0.12 or ((rg or 0) >= 0.05 and (eg or 0) >= 0.15):
+    if (rg or 0) >= 0.12 or ((rg or 0) >= 0.05 and (eg or 0) >= 0.15) or ((fe or 0) >= 0.15 and (rg or fr or 0) >= 0.05):
         return _chk("growth", "fund", "צמיחה חזקה", GOOD, txt, 1.0)
-    if (rg is not None and rg < -0.03) or (eg is not None and eg < -0.20):
+    if (rg is not None and rg < -0.03) or (eg is not None and eg < -0.20) or (fe is not None and fe < -0.10):
         return _chk("growth", "fund", "העסק מתכווץ", BAD, txt, 1.0)
     return _chk("growth", "fund", "צמיחה מתונה", OK, txt, 1.0)
+
+
+def _fcf_yield(f):
+    fcf, cap = _f(f.get("freeCashflow")), _f(f.get("marketCap"))
+    return fcf / cap if fcf is not None and cap and cap > 0 else None
+
+
+def check_cashflow(m, f, ctx):
+    """Cash actually left after running and investing in the business. Harder to dress up than profit."""
+    fcf, rev = _f(f.get("freeCashflow")), _f(f.get("totalRevenue"))
+    if fcf is None or (f.get("sector") or "") == "Financial Services":
+        return _chk("cashflow", "fund", "תזרים מזומנים", NA, "אין נתונים (או בנק/ביטוח, שם התזרים לא משקף)", 1.0)
+    fy = _fcf_yield(f)
+    fm = fcf / rev if rev else None
+    parts = ["תזרים מזומנים חופשי " + ("חיובי" if fcf > 0 else "שלילי")]
+    if fy is not None:
+        parts.append(f"{fy * 100:.1f}% משווי החברה בשנה")
+    if fm is not None:
+        parts.append(f"{fm * 100:.0f}% מהמכירות")
+    txt = ", ".join(parts)
+    if fcf < 0:
+        return _chk("cashflow", "fund", "החברה שורפת מזומנים", BAD, txt, 1.0)
+    if (fy or 0) >= 0.045 or ((fm or 0) >= 0.18 and (fy or 0) >= 0.02):
+        return _chk("cashflow", "fund", "מייצרת הרבה מזומנים", GOOD, txt, 1.0)
+    return _chk("cashflow", "fund", "מייצרת מזומנים", OK, txt, 1.0)
+
+
+def check_revisions(m, f, ctx):
+    """Are analysts raising or cutting their profit forecasts? One of the better-documented
+    predictors of the next months (forecasts tend to keep moving the same way)."""
+    x = ctx.get("extra") or {}
+    r30, r90 = _f(x.get("eps_rev_30d")), _f(x.get("eps_rev_90d"))
+    up, dn = x.get("rev_up_30d"), x.get("rev_down_30d")
+    if r30 is None and up is None:
+        return _chk("revisions", "sent", "שינויים בתחזיות הרווח", NA, "אין נתונים על תחזיות האנליסטים", 1.3)
+    pts, parts = 0.0, []
+    if r30 is not None:
+        parts.append(f"תחזית הרווח {_pct(r30, 1)} בחודש האחרון")
+        pts += 1 if r30 > 0.01 else -1 if r30 < -0.01 else 0
+    if r90 is not None:
+        parts.append(f"{_pct(r90, 1)} בשלושה חודשים")
+        pts += 0.5 if r90 > 0.03 else -0.5 if r90 < -0.03 else 0
+    if up is not None and dn is not None and (up or dn):
+        parts.append(f"{up} אנליסטים העלו תחזית ו-{dn} הורידו בחודש האחרון")
+        pts += 1 if up >= dn + 2 else -1 if dn >= up + 2 else 0
+    txt = ", ".join(parts)
+    if pts >= 1.5:
+        return _chk("revisions", "sent", "האנליסטים מעלים את תחזיות הרווח", GOOD, txt, 1.3)
+    if pts <= -1.5:
+        return _chk("revisions", "sent", "האנליסטים מורידים את תחזיות הרווח", BAD, txt, 1.3)
+    return _chk("revisions", "sent", "תחזיות הרווח יציבות", OK, txt, 1.3)
+
+
+def check_analyst_moves(m, f, ctx):
+    """Recent rating upgrades/downgrades and price-target changes (last 90 days)."""
+    x = ctx.get("extra") or {}
+    keys = ("upgrades_90d", "downgrades_90d", "pt_raises_90d", "pt_lowers_90d")
+    rc = _f(x.get("rec_change_3m"))
+    if all(x.get(k) is None for k in keys) and rc is None:
+        return _chk("moves", "sent", "שדרוגים והורדות דירוג", NA, "אין נתונים", 0.8)
+    u, d, r, lo = (x.get(k) or 0 for k in keys)
+    net = (u - d) + 0.5 * (r - lo)
+    parts = [f"ב-3 החודשים האחרונים: {u} שדרוגים, {d} הורדות דירוג, {r} העלאות ו-{lo} הורדות של מחיר היעד"]
+    if rc is not None:
+        if rc <= -0.15:
+            net += 1; parts.append("ההמלצה הממוצעת השתפרה")
+        elif rc >= 0.15:
+            net -= 1; parts.append("ההמלצה הממוצעת הורעה")
+    txt = ", ".join(parts)
+    if net >= 2:
+        return _chk("moves", "sent", "אנליסטים משדרגים", GOOD, txt, 0.8)
+    if net <= -2:
+        return _chk("moves", "sent", "אנליסטים מורידים דירוג", BAD, txt, 0.8)
+    return _chk("moves", "sent", "בלי שינוי בולט בדירוגים", OK, txt, 0.8)
+
+
+def check_insiders(m, f, ctx):
+    """Insiders sell for many reasons, but buy for one: they think the price will rise."""
+    x = ctx.get("extra") or {}
+    b, sl, npct = x.get("insider_buys"), x.get("insider_sells"), _f(x.get("insider_net_pct"))
+    if b is None and sl is None:
+        return _chk("insiders", "sent", "קניות של מנהלי החברה", NA, "אין נתונים", 0.5)
+    b, sl = b or 0, sl or 0
+    txt = f"ב-6 החודשים האחרונים: {b} קניות ו-{sl} מכירות של מנהלים ובעלי עניין"
+    if npct is not None:
+        txt += f", שינוי נטו {_pct(npct, 1)} מהמניות שבידיהם"
+    if b >= 2 and b > sl and (npct is None or npct > 0):
+        return _chk("insiders", "sent", "המנהלים קונים מניות", GOOD, txt, 0.5)
+    if npct is not None and npct <= -0.05 and sl >= 5 and b == 0:
+        return _chk("insiders", "sent", "המנהלים מוכרים הרבה", BAD, txt, 0.5)
+    return _chk("insiders", "sent", "בלי קניות בולטות של המנהלים", OK, txt, 0.5)
+
+
+def check_short(m, f, ctx):
+    sp, sr = _f(f.get("shortPercentOfFloat")), _f(f.get("shortRatio"))
+    if sp is None:
+        return _chk("short", "sent", "הימורים נגד המניה (שורט)", NA, "אין נתונים", 0.4)
+    txt = f"{sp * 100:.1f}% מהמניות הזמינות מושאלות בשורט"
+    if sr is not None:
+        txt += f" ({sr:.1f} ימי מסחר לכסות)"
+    if sp >= 0.15:
+        return _chk("short", "sent", "הרבה משקיעים מהמרים נגד המניה", BAD, txt, 0.4)
+    if sp <= 0.02:
+        return _chk("short", "sent", "כמעט אין הימורים נגד המניה", GOOD, txt, 0.4)
+    return _chk("short", "sent", "מעט הימורים נגד המניה", OK, txt, 0.4)
+
+
+def check_model(m, f, ctx):
+    """The learned technical score (factors.py): 16 price/volume signals weighted by how well each
+    predicted the next 3 months over the last 3 years."""
+    tm = ctx.get("tech_model")
+    if not tm or tm.get("score") is None:
+        return _chk("model", "tech", "בדיקה מול העבר", NA, "אין מספיק היסטוריה", 0)
+    T, e = tm["score"], _edge(tm)
+    pos = [p["name"] for p in tm.get("parts", []) if p["c"] > 0.004][:3]
+    neg = [p["name"] for p in tm.get("parts", []) if p["c"] < -0.004][:3]
+    txt = f"ציון טכני {T * 100:+.0f} (מ-100- עד 100+)"
+    if e.get("beat") is not None:
+        txt += (f". מניות עם ציון דומה בעבר: {e['beat'] * 100:.0f}% עשו יותר מהמדד ב{e['when']} הבאים"
+                f", בממוצע {_pct(e['x'], 1)} מול המדד")
+    tr = tm.get("trust")
+    if tr is not None and tr < 0.5:
+        txt += ". בבדיקה על התקופה האחרונה הגרף לבדו לא חזה טוב, ולכן המשקל שלו בהמלצה נמוך"
+    if pos:
+        txt += ". מחזק: " + ", ".join(pos)
+    if neg:
+        txt += ". מחליש: " + ", ".join(neg)
+    st = GOOD if T >= 0.3 else BAD if T <= -0.3 else OK
+    title = {GOOD: "התמונה הטכנית חזקה לפי נתוני העבר", OK: "תמונה טכנית בינונית", BAD: "תמונה טכנית חלשה לפי נתוני העבר"}[st]
+    return _chk("model", "tech", title, st, txt, 0)
+
+
+def _edge(tm):
+    e = (tm or {}).get("edge") or {}
+    if (tm or {}).get("horizon") == "x1m":
+        return {"beat": e.get("beat1m"), "x": e.get("x1m"), "when": "חודש"}
+    return {"beat": e.get("beat3m"), "x": e.get("x3m"), "when": "שלושת החודשים"}
+
+
+def check_momentum(m, f, ctx):
+    mo, fh = m.get("mom_12_1"), m.get("from_high")
+    if mo is None or fh is None:
+        return _chk("momentum", "tech", "מומנטום שנתי", NA, "אין מספיק היסטוריה", 0)
+    txt = f"{_pct(mo)} בשנה (בלי החודש האחרון), {_pct(fh)} מהשיא השנתי"
+    if mo > 0.15 and fh > -0.10:
+        return _chk("momentum", "tech", "מומנטום שנתי חזק, קרובה לשיא", GOOD, txt, 0)
+    if mo < -0.10 and fh < -0.25:
+        return _chk("momentum", "tech", "מומנטום שנתי חלש, רחוקה מהשיא", BAD, txt, 0)
+    return _chk("momentum", "tech", "מומנטום שנתי בינוני", OK, txt, 0)
+
+
+def check_rel_strength(m, f, ctx):
+    rs = m.get("rs_3m")
+    sec = next((p["v"] for p in ((ctx.get("tech_model") or {}).get("parts") or []) if p["k"] == "rs_sector"), None)
+    if rs is None:
+        return _chk("relstr", "tech", "חוזק יחסי", NA, "אין נתונים", 0)
+    txt = f"{_pct(rs)} מול המדד ב-3 חודשים"
+    if sec is not None:
+        txt += f", {_pct(sec)} מול מניות מאותו תחום"
+    if rs >= 0.05 and (sec is None or sec >= 0):
+        return _chk("relstr", "tech", "חזקה מהשוק ומהמתחרות", GOOD, txt, 0)
+    if rs <= -0.08 and (sec is None or sec <= 0):
+        return _chk("relstr", "tech", "חלשה מהשוק ומהמתחרות", BAD, txt, 0)
+    return _chk("relstr", "tech", "חוזק יחסי בינוני", OK, txt, 0)
 
 
 def check_analysts(m, f, ctx):
@@ -360,8 +543,10 @@ def check_market(m, f, ctx):
     return _chk("market", "risk", "השוק הכללי מעורב", OK, notes, 0)
 
 
-CHECKS = [check_trend, check_timing, check_entry, check_catalysts, check_earnings_date, check_last_earnings, check_valuation,
-          check_profitability, check_balance, check_growth, check_analysts, check_news, check_risk, check_market]
+CHECKS = [check_model, check_trend, check_momentum, check_rel_strength, check_timing, check_entry, check_catalysts,
+          check_earnings_date, check_last_earnings, check_valuation, check_profitability, check_cashflow, check_balance,
+          check_growth, check_revisions, check_analyst_moves, check_analysts, check_insiders, check_short, check_news,
+          check_risk, check_market]
 
 GROUPS = {"tech": "מגמה ותזמון", "fund": "העסק עצמו", "sent": "אנליסטים וחדשות", "event": "אירועים קרובים",
           "risk": "סיכון ושוק"}
@@ -398,6 +583,9 @@ def exit_plan(m: dict, f: dict, upside) -> dict:
             "basis_target": basis_t, "basis_stop": basis_stop}
 
 
+RANK = {"model": 2.2, "momentum": 0.9, "relstr": 0.9, "earn_date": 0.5, "market": 0.5}  # importance of info-only checks
+
+
 def _r(c):
     return {"status": c["status"], "title": c["title"], "text": c["text"], "plain": c.get("plain"), "key": c["key"]}
 
@@ -406,7 +594,10 @@ SIMPLE_NAME = {"trend": "כיוון המחיר", "timing": "האם זה זמן �
                "catalyst": "סימנים לעלייה קרובה", "earn_date": "דוח רווחים קרוב",
                "earn_last": "הדוח האחרון", "value": "האם המחיר הוגן", "quality": "האם החברה מרוויחה",
                "balance": "חובות ומזומן", "growth": "האם החברה גדלה", "analysts": "מה חושבים המומחים",
-               "news": "מה כותבים בחדשות", "risk": "כמה המניה קופצת", "market": "מצב הבורסה כולה"}
+               "news": "מה כותבים בחדשות", "risk": "כמה המניה קופצת", "market": "מצב הבורסה כולה",
+               "model": "מה קרה בעבר למניות עם גרף דומה", "momentum": "עלייה לאורך השנה",
+               "relstr": "חזקה יותר מהשוק?", "cashflow": "כמה כסף נשאר בקופה", "revisions": "האם התחזיות לרווח עולות",
+               "moves": "שדרוגים והורדות של אנליסטים", "insiders": "האם המנהלים קונים", "short": "כמה מהמרים נגדה"}
 
 
 def plain(c, m, f, ctx) -> str:
@@ -485,6 +676,38 @@ def plain(c, m, f, ctx) -> str:
     if k == "market":
         return {GOOD: "הבורסה כולה בעלייה, וזה עוזר לרוב המניות", OK: "לבורסה כולה אין כרגע כיוון ברור",
                 BAD: "הבורסה כולה בירידה. בתקופה כזו גם מניות טובות יורדות"}[st]
+    if k == "model":
+        e = _edge(ctx.get("tech_model"))
+        b = e["beat"]
+        tail = (f" בדקנו אחורה: מניות עם גרף דומה עשו יותר מהבורסה ב-{b * 100:.0f}% מהמקרים ב{e['when']} הבאים."
+                if b is not None else "")
+        return {GOOD: "הגרף של המניה נראה כמו גרפים שבעבר המשיכו לעלות." + tail,
+                OK: "הגרף של המניה לא חזק ולא חלש במיוחד." + tail,
+                BAD: "הגרף של המניה נראה כמו גרפים שבעבר המשיכו לחלוש." + tail}[st]
+    if k == "momentum":
+        return {GOOD: "המניה עלתה יפה בשנה האחרונה והיא קרובה לשיא. מניות כאלה נוטות להמשיך לעלות",
+                OK: "בשנה האחרונה המניה לא בלטה לטובה או לרעה",
+                BAD: "המניה ירדה בשנה האחרונה ורחוקה מהשיא"}[st]
+    if k == "relstr":
+        return {GOOD: "המניה עולה יותר מהבורסה ויותר ממניות דומות לה", OK: "המניה זזה בערך כמו הבורסה",
+                BAD: "המניה חלשה יותר מהבורסה וממניות דומות לה"}[st]
+    if k == "cashflow":
+        return {GOOD: "אחרי כל ההוצאות וההשקעות נשאר לחברה הרבה כסף מזומן", OK: "לחברה נשאר כסף מזומן אחרי ההוצאות",
+                BAD: "החברה מוציאה יותר כסף ממה שנכנס לה"}[st]
+    if k == "revisions":
+        return {GOOD: "האנליסטים מעלים לאחרונה את התחזית לרווח של החברה. זה סימן טוב שמקדים לעיתים קרובות עלייה",
+                OK: "האנליסטים לא שינו הרבה את התחזית לרווח",
+                BAD: "האנליסטים מורידים לאחרונה את התחזית לרווח של החברה. זה סימן אזהרה"}[st]
+    if k == "moves":
+        return {GOOD: "לאחרונה יותר אנליסטים משדרגים את המניה או מעלים את מחיר היעד", OK: "לא היו לאחרונה שינויים בולטים בהמלצות",
+                BAD: "לאחרונה יותר אנליסטים מורידים את ההמלצה או את מחיר היעד"}[st]
+    if k == "insiders":
+        return {GOOD: "מנהלים בחברה קנו מניות בכסף שלהם. הם מכירים את החברה הכי טוב",
+                OK: "המנהלים לא קנו מניות לאחרונה (מכירות של מנהלים הן דבר רגיל)",
+                BAD: "מנהלים בחברה מכרו הרבה מניות לאחרונה"}[st]
+    if k == "short":
+        return {GOOD: "כמעט אף אחד לא מהמר על ירידה של המניה", OK: "מעט משקיעים מהמרים על ירידה של המניה",
+                BAD: "הרבה משקיעים מהמרים שהמניה תרד. זה סימן אזהרה, וגם גורם לקפיצות חדות"}[st]
     return c["text"]
 
 
@@ -494,8 +717,23 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
         c["name"] = SIMPLE_NAME.get(c["key"], c["title"])
         c["plain"] = plain(c, m, f, ctx)
     by = {c["key"]: c for c in checks}
-    overall, w_all = _score(checks)
-    fund, w_fund = _score(checks, "fund")
+    _, w_all = _score(checks)
+    # ---- four parts, each -1..+1 ---------------------------------------------------------
+    # price & timing: the learned model (tested on 3 years of prices) blended with the rule checks
+    #   that encode the goal: an uptrend, bought at a good entry price, with signs of a coming rise
+    rules = [c for c in checks if c["key"] in ("trend", "timing", "entry", "catalyst")]
+    rules_t, _ = _score(rules)
+    mt = (ctx.get("tech_model") or {}).get("score")
+    trust = (ctx.get("tech_model") or {}).get("trust", 1.0)
+    trust = 1.0 if trust is None else trust
+    wm = 0.55 * trust  # the model only gets weight in proportion to how well it did out of sample
+    tech = rules_t if mt is None else (mt if rules_t is None else wm * mt + (1 - wm) * rules_t)
+    fund, _ = _score(checks, "fund")          # the business: value, profits, cash, debt, growth, last report
+    sent, _ = _score(checks, "sent")          # expectations: forecast revisions, ratings, insiders, short, news
+    risk_s, _ = _score(checks, "risk")
+    parts = [(tech, 0.42), (fund, 0.33), (sent, 0.17), (risk_s, 0.08)]
+    den = sum(w for v, w in parts if v is not None)
+    overall = sum(v * w for v, w in parts if v is not None) / den if den else None
     trend = by["trend"]["status"]
     timing = by["timing"]["status"]
     earn_soon = by["earn_date"]["status"] == BAD
@@ -508,8 +746,11 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
     possible = sum(c["weight"] for c in checks if c["weight"] > 0)
     coverage = w_all / possible if possible else 0
 
+    is_fund_data = fund is not None
     fund = fund if fund is not None else 0.0
+    tech = tech if tech is not None else 0.0
     overall = overall if overall is not None else 0.0
+    revis = by["revisions"]["status"]
     p = m.get("price")
 
     # ---- decision tree -----------------------------------------------------------------
@@ -527,15 +768,15 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
     if market_bad:
         waits.append("הבורסה כולה בירידה. אם קונים, עדיף בכמה פעמים קטנות ולא בבת אחת")
 
-    if fund <= -0.35 or (trend == BAD and fund < 0.1) or overall <= -0.3:
+    clear = not earn_soon and timing != BAD and not (market_bad and risk_lvl >= 4)
+    if fund <= -0.35 or (trend == BAD and fund < 0.1 and tech < 0) or (tech <= -0.45 and fund < 0.3) or overall <= -0.25:
         verdict = "avoid"
-    elif fund >= 0.0 and trend == GOOD and overall >= 0.25 and not earn_soon and timing != BAD \
-            and not (market_bad and risk_lvl >= 4):
+    elif fund >= -0.05 and trend == GOOD and tech >= 0.2 and overall >= 0.22 and clear:
         verdict = "buy"
-    elif fund >= 0.0 and trend != BAD and entry == GOOD and cat["status"] == GOOD and overall >= 0.15 \
-            and not earn_soon and timing != BAD and not (market_bad and risk_lvl >= 4):
+    elif fund >= 0.0 and trend != BAD and entry == GOOD and cat["status"] == GOOD and tech >= 0.05 \
+            and overall >= 0.15 and clear:
         verdict = "buy"  # good price inside an uptrend, with signs of a coming rise
-    elif fund >= -0.1 and overall >= -0.05:
+    elif fund >= -0.15 and overall >= -0.08:
         verdict = "wait"
     else:
         verdict = "avoid"
@@ -546,17 +787,28 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
     if verdict == "buy" and entry == BAD and by["entry"]["title"].startswith("רחוקה"):
         verdict = "wait"
         waits.append(f"המחיר רחוק מקו התמיכה. מחיר כניסה טוב יותר: בערך {m['ma50']:.2f}, או לקנות בחלקים")
+    if verdict == "buy" and revis == BAD:
+        verdict = "wait"
+        waits.append("האנליסטים מורידים עכשיו את תחזיות הרווח. לחכות שהתחזיות יתייצבו")
+    if verdict == "buy" and mt is not None and mt <= -0.2 and trust >= 0.5:
+        verdict = "wait"
+        waits.append("לפי 3 השנים האחרונות, מניות עם גרף כזה לרוב לא עשו יותר מהשוק. לחכות לשיפור בגרף")
 
     # how attractive is buying right now: business + trend, plus entry price and early signs of a rise
-    opp = 50 + 25 * overall + {GOOD: 12, OK: 0, BAD: -12, NA: 0}[entry] \
+    opp = 50 + 22 * overall + 8 * (mt or 0) + {GOOD: 12, OK: 0, BAD: -12, NA: 0}[entry] \
         + min(4 * len(cat["signals"]), 16) - min(5 * len(cat["neg_signals"]), 15)
     opp = int(max(0, min(100, round(opp))))
 
-    confidence = "גבוהה" if coverage > 0.8 and abs(overall) > 0.35 else "בינונית" if coverage > 0.55 else "נמוכה"
+    # confidence: enough data, a clear score, and the parts pointing the same way
+    signs = [v for v in (tech, fund if is_fund_data else None, sent) if v is not None and abs(v) > 0.1]
+    agree = len(signs) <= 1 or all(x > 0 for x in signs) or all(x < 0 for x in signs)
+    confidence = "גבוהה" if coverage > 0.7 and abs(overall) > 0.3 and agree \
+        else "בינונית" if coverage > 0.5 and (agree or abs(overall) > 0.3) else "נמוכה"
+    edge = _edge(ctx.get("tech_model")) if ctx.get("tech_model") else None
 
     # ---- headline reasons ---------------------------------------------------------------
     def top(lst, n):
-        return sorted(lst, key=lambda c: -c["weight"])[:n]
+        return sorted(lst, key=lambda c: -RANK.get(c["key"], c["weight"]))[:n]
 
     if verdict == "buy":
         summary = "חברה במצב טוב, והמחיר בעלייה. אין כרגע סיבה מיוחדת לחכות."
@@ -582,6 +834,10 @@ def consult(m: dict, f: dict, ctx: dict) -> dict:
     return {"verdict": verdict, "summary": summary, "exit": ex, "reasons": reasons, "cautions": cautions,
             "waits": waits if verdict != "avoid" else [w for w in waits if "200" in w][:1],
             "score": round(overall * 100), "fund_score": round(fund * 100), "opp": opp,
+            "parts": {"tech": round(tech * 100), "fund": round(fund * 100) if is_fund_data else None,
+                      "sent": round(sent * 100) if sent is not None else None,
+                      "model": round(mt * 100) if mt is not None else None},
+            "edge": edge,
             "entry": entry, "signals": cat["signals"][:5], "neg_signals": cat["neg_signals"][:3],
             "confidence": confidence, "checks": checks,
             "counts": {"good": len(greens), "bad": len(reds),
